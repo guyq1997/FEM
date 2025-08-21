@@ -30,6 +30,12 @@
 
 ## 快速开始
 
+### 本地跑
+本地如果安装了dealii，可以直接跑。
+```bash
+cmake -DDEAL_II_DIR=/Users/guyuqiang/dealii-candi/deal.II-v9.7.0/lib/cmake/deal.II
+```
+
 ### 2.1 拉取镜像
 
 打开 **Terminal**（或 Cursor）并执行：(https://github.com/dealii/dealii/wiki/Getting-deal.II)
@@ -50,6 +56,22 @@ docker run -it --rm --user root -v /Users/guyuqiang/deal.ii_learn/dealii_docker_
 
 - `--user root` 让你在容器内拥有写权限
 
+如需为容器分配（或限制）更多 CPU，以提升编译/仿真速度，可添加 `--cpus` 参数。建议为系统保留 1-2 个核心，当前机器有 10 核，推荐给容器分配 8：
+
+```bash
+docker run -it --rm \
+  --user root \
+  --cpus=8 \
+  -e DEAL_II_NUM_THREADS=8 \
+  -v /Users/guyuqiang/deal.ii_learn/dealii_docker_volume:/work \
+  -w /work \
+  dealii/dealii:master-jammy bash
+```
+
+说明：
+- `--cpus=8` 将容器可用 CPU 上限设为 8（可按需调整）
+- `-e DEAL_II_NUM_THREADS=8` 建议与 CPU 数一致，限制 deal.ii 内部线程数，避免过度并行
+
 ---
 
 ## 编译 / 运行代码
@@ -63,6 +85,14 @@ make run
 ```
 
 所有输出（日志、模型、图表等）都会写入同一挂载目录，因此能在 macOS Finder / VS Code 等工具中即时查看。
+
+如需更快的并行编译与运行（与上文 `--cpus`/`DEAL_II_NUM_THREADS` 对应调整）：
+
+```bash
+cmake .
+make -j8   # 与分配的 CPU 数匹配，例如 8
+DEAL_II_NUM_THREADS=8 make run   # 或已在 docker run 时通过 -e 设定
+```
 
 ---
 

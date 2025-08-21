@@ -54,6 +54,12 @@ docker pull <registry>/deal.ii:latest
 docker run -it --rm --user root -v /Users/guyuqiang/deal.ii_learn/dealii_docker_volume:/work -w /work dealii/dealii:master-jammy bash
 ```
 
+Windows:
+```bash
+docker run -it --rm --user root -v C:\Users\GYQ\Documents\GitHub\FEM:/work -w /work dealii/dealii:master-jammy bash
+```
+
+
 - `--user root` 让你在容器内拥有写权限
 
 如需为容器分配（或限制）更多 CPU，以提升编译/仿真速度，可添加 `--cpus` 参数。建议为系统保留 1-2 个核心，当前机器有 10 核，推荐给容器分配 8：

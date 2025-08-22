@@ -79,7 +79,7 @@ namespace PlateWithHole
       DoFHandler<dim> dof_handler;
 
       
-      const MappingFE<dim> mapping;
+      const MappingQ<dim> mapping;
 
       // 用于处理网格中的悬点约束
       AffineConstraints<double> hanging_node_constraints;
@@ -135,9 +135,9 @@ namespace PlateWithHole
     , this_mpi_process(Utilities::MPI::this_mpi_process(mpi_communicator))
     , pcout(std::cout, (this_mpi_process == 0))
 
-    , fe(FE_SimplexP<dim>(2) ^ dim)
+    , fe(FE_Q<dim>(2) ^ dim)
     , dof_handler(triangulation)
-    , mapping(FE_SimplexP<dim>(2))
+    , mapping(2)
     , right_edge_face(0.2)
     , L(1.0)
     , T(0.1)
@@ -180,10 +180,10 @@ namespace PlateWithHole
   template <int dim>
   void ElasticProblem<dim>::assemble_system()
   {
-    const QGaussSimplex<dim> quadrature_formula(fe.degree + 1);
+    const QGauss<dim> quadrature_formula(fe.degree + 1);
     FEValues<dim> fe_values(mapping, fe, quadrature_formula, update_values | update_gradients | update_quadrature_points | update_JxW_values);
     
-    const QGaussSimplex<dim - 1> face_quadrature_formula(fe.degree + 1);
+    const QGauss<dim - 1> face_quadrature_formula(fe.degree + 1);
     FEFaceValues<dim> fe_face_values(mapping,
                                      fe,
                                      face_quadrature_formula,
@@ -253,17 +253,17 @@ namespace PlateWithHole
         }
       }
 
-      // Neumann traction on right boundary (LOADED_XL, boundary_id = 3)
+      // Neumann traction on right boundary (LOADED_XL, boundary_id = 2)
       for (unsigned int face_no = 0; face_no < cell->n_faces(); ++face_no)
         if (cell->face(face_no)->at_boundary() &&
-            cell->face(face_no)->boundary_id() == static_cast<types::boundary_id>(3))
+            cell->face(face_no)->boundary_id() == static_cast<types::boundary_id>(2))
         {
           fe_face_values.reinit(cell, face_no);
 
           for (const unsigned int q_point : fe_face_values.quadrature_point_indices())
           {
             Tensor<1, dim> traction;
-            traction[0] = 1.0; // x-direction traction
+            traction[0] = 100.0; // x-direction traction
             if (dim > 1)
               traction[1] = 0.0;
             if (dim > 2)
@@ -288,7 +288,7 @@ namespace PlateWithHole
 
     std::map<types::global_dof_index, double> boundary_values;
     VectorTools::interpolate_boundary_values(dof_handler,
-                                             types::boundary_id(2),
+                                             types::boundary_id(1),
                                              Functions::ZeroFunction<dim>(dim),
                                              boundary_values);
     MatrixTools::apply_boundary_values(boundary_values,
@@ -324,7 +324,7 @@ namespace PlateWithHole
     Vector<float> local_error_per_cell(triangulation.n_active_cells());
 
     KellyErrorEstimator<dim>::estimate(dof_handler,
-                                       QGaussSimplex<dim - 1>(fe.degree + 1),
+                                       QGauss<dim - 1>(fe.degree + 1),
                                        {},
                                        localized_solution,
                                        local_error_per_cell,
@@ -393,30 +393,31 @@ namespace PlateWithHole
   {
     GridIn<dim> grid_in;
     grid_in.attach_triangulation(triangulation);
-    std::ifstream input_file("plate_with_hole.msh");
+    std::ifstream input_file("plate_with_hole_hex.msh");
     grid_in.read(input_file, GridIn<dim>::Format::msh);
 
-    // Set manifold_id=4 on all boundary faces with boundary_id=4 (HOLE_WALL)
-    for (const auto &cell : triangulation.active_cell_iterators())
-      if (cell->at_boundary())
-        for (unsigned int f = 0; f < cell->n_faces(); ++f)
-          if (cell->face(f)->at_boundary() &&
-              cell->face(f)->boundary_id() == static_cast<types::boundary_id>(4))
-            cell->face(f)->set_manifold_id(static_cast<types::manifold_id>(4));
+    // Defer setting cylindrical manifold until after first refinement
 
-    const Point<3> axis_p0(L/2, L/2, 0.0);
-    const Point<3> axis_p1(L/2, L/2, T);
-    CylindricalManifold<3> curved(axis_p0, axis_p1);
-
-    triangulation.set_manifold(static_cast<types::manifold_id>(4), curved);
-
-    for (unsigned int cycle = 0; cycle < 3; ++cycle)
+    for (unsigned int cycle = 0; cycle < 6; ++cycle)
       {
         std::cout << "Cycle " << cycle << ':' << std::endl;
  
         if (cycle == 0)
           {
-            triangulation.refine_global(1);
+            // triangulation.refine_global(1);
+
+            // Now set manifold_id=3 on HOLE_WALL faces and attach the manifold
+            for (const auto &cell : triangulation.active_cell_iterators())
+              if (cell->at_boundary())
+                for (unsigned int f = 0; f < cell->n_faces(); ++f)
+                  if (cell->face(f)->at_boundary() &&
+                      cell->face(f)->boundary_id() == static_cast<types::boundary_id>(3))
+                    cell->face(f)->set_manifold_id(static_cast<types::manifold_id>(3));
+
+            const Point<3> axis_p0(L/2, L/2, 0.0);
+            const Point<3> axis_p1(L/2, L/2, T);
+            static CylindricalManifold<3> curved(axis_p0, axis_p1);
+            triangulation.set_manifold(static_cast<types::manifold_id>(3), curved);
           }
         else
           refine_grid();

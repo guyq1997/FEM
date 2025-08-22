@@ -50,8 +50,9 @@ docker pull <registry>/deal.ii:latest
 
 假设你希望把当前目录 `$(pwd)` 作为卷映射到容器内的 `/workspace`：
 
+Mac:
 ```bash
-docker run -it --rm --user root -v /Users/guyuqiang/deal.ii_learn/dealii_docker_volume:/work -w /work dealii/dealii:master-jammy bash
+docker run -it --rm -v /Users/guyuqiang/deal.ii_learn/dealii_docker_volume:/work -w /work dealii/dealii:master-jammy bash
 ```
 
 Windows:

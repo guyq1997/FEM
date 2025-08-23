@@ -102,6 +102,9 @@ namespace PlateWithHole
       const double L;
       const double T;
       const double R;
+
+      double previous_solution_norm;
+      double last_estimated_error;
   };
 
   template <int dim>
@@ -150,6 +153,8 @@ namespace PlateWithHole
     , L(1.0)
     , T(0.1)
     , R(0.15)
+    , previous_solution_norm(-1.0)
+    , last_estimated_error(-1.0)
   {}
 
   template <int dim>
@@ -158,10 +163,10 @@ namespace PlateWithHole
     dof_handler.distribute_dofs(fe);
 
     locally_owned_dofs = dof_handler.locally_owned_dofs();
-    DoFTools::extract_locally_relevant_dofs(dof_handler, locally_relevant_dofs);
+    locally_relevant_dofs = DoFTools::extract_locally_relevant_dofs(dof_handler);
 
     constraints.clear();
-    constraints.reinit(locally_relevant_dofs);
+    constraints.reinit(locally_owned_dofs, locally_relevant_dofs);
     DoFTools::make_hanging_node_constraints(dof_handler, constraints);
     VectorTools::interpolate_boundary_values(dof_handler,
                                              types::boundary_id(1),
@@ -335,6 +340,9 @@ namespace PlateWithHole
                                        solution_with_ghosts,
                                        estimated_error_per_cell);
 
+    last_estimated_error = estimated_error_per_cell.l2_norm();
+    pcout << "   Kelly error (L2):              " << last_estimated_error << std::endl;
+
     parallel::distributed::GridRefinement::refine_and_coarsen_fixed_fraction(triangulation,
                                                                               estimated_error_per_cell,
                                                                               0.3,
@@ -427,6 +435,21 @@ namespace PlateWithHole
         const unsigned int n_iterations = solve();
         pcout << "   Solver converged in " << n_iterations << " iterations."
         << std::endl;
+
+        // Solution norms and relative change diagnostics
+        const double current_solution_norm = solution_with_ghosts.l2_norm();
+        if (previous_solution_norm > 0.0)
+        {
+          const double rel_change = std::abs(current_solution_norm - previous_solution_norm) /
+                                    (previous_solution_norm > 0 ? previous_solution_norm : 1.0);
+          pcout << "   ||u||_2:                       " << current_solution_norm << std::endl;
+          pcout << "   Relative change vs previous:   " << rel_change << std::endl;
+        }
+        else
+        {
+          pcout << "   ||u||_2:                       " << current_solution_norm << std::endl;
+        }
+        previous_solution_norm = current_solution_norm;
         output_results(cycle);
       }
 

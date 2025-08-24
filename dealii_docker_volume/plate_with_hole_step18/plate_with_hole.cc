@@ -47,6 +47,7 @@
 #include <thread>
 #include <fstream>
 #include <iostream>
+#include <cmath>
 
 namespace PlateWithHole
 {
@@ -57,6 +58,7 @@ namespace PlateWithHole
   {
     public:
       ElasticProblem();
+      ~ElasticProblem();
       void run();
 
     private:
@@ -65,6 +67,7 @@ namespace PlateWithHole
       unsigned int solve();
       void refine_grid();
       void output_results(const unsigned int cycle) const;
+      double compute_solution_L2_norm() const;
 
       // MPI Communicator的作用是让多个处理器之间能够互相沟通，传输数据，以及传递它们需要计算的部分。
       MPI_Comm mpi_communicator;
@@ -85,7 +88,7 @@ namespace PlateWithHole
       const MappingQ<dim> mapping;
 
       // 用于处理网格中的悬点约束
-      AffineConstraints<double> constraints;
+      AffineConstraints<double> hanging_node_constraints;
 
       // 用于存储系统矩阵以及向量，方便使用PETSc进行并行计算
       PETScWrappers::MPI::SparseMatrix system_matrix;
@@ -105,6 +108,14 @@ namespace PlateWithHole
 
       double previous_solution_norm;
       double last_estimated_error;
+      // Convergence control
+      const double qoi_tol; // relative tolerance for QoI convergence
+      const unsigned int min_consecutive_satisfied; // require repeated satisfaction
+      unsigned int consecutive_qoi_satisfied;
+      // Convergence study helpers
+      std::vector<double> qoi_values;
+      const double refinement_ratio; // r between cycles for uniform refinement
+      const bool use_uniform_refinement; // true: refine_global(1), false: adaptive
   };
 
   template <int dim>
@@ -145,7 +156,7 @@ namespace PlateWithHole
     , n_mpi_processes(Utilities::MPI::n_mpi_processes(mpi_communicator))
     , this_mpi_process(Utilities::MPI::this_mpi_process(mpi_communicator))
     , pcout(std::cout, (this_mpi_process == 0))
-    , triangulation(mpi_communicator)
+    , triangulation(MPI_COMM_WORLD)
     , fe(FE_Q<dim>(2) ^ dim)
     , dof_handler(triangulation)
     , mapping(2)
@@ -155,7 +166,20 @@ namespace PlateWithHole
     , R(0.15)
     , previous_solution_norm(-1.0)
     , last_estimated_error(-1.0)
+    , qoi_tol(1e-3)
+    , min_consecutive_satisfied(2)
+    , consecutive_qoi_satisfied(0)
+    , qoi_values()
+    , refinement_ratio(2.0)
+    , use_uniform_refinement(false)
   {}
+
+  template <int dim>
+  ElasticProblem<dim>::~ElasticProblem()
+  {
+    dof_handler.clear();
+  }
+
 
   template <int dim>
   void ElasticProblem<dim>::setup_system()
@@ -165,17 +189,13 @@ namespace PlateWithHole
     locally_owned_dofs = dof_handler.locally_owned_dofs();
     locally_relevant_dofs = DoFTools::extract_locally_relevant_dofs(dof_handler);
 
-    constraints.clear();
-    constraints.reinit(locally_owned_dofs, locally_relevant_dofs);
-    DoFTools::make_hanging_node_constraints(dof_handler, constraints);
-    VectorTools::interpolate_boundary_values(dof_handler,
-                                             types::boundary_id(1),
-                                             Functions::ZeroFunction<dim>(dim),
-                                             constraints);
-    constraints.close();
+    hanging_node_constraints.clear();
+    hanging_node_constraints.reinit(locally_owned_dofs, locally_relevant_dofs);
+    DoFTools::make_hanging_node_constraints(dof_handler, hanging_node_constraints);
+    hanging_node_constraints.close();
 
     DynamicSparsityPattern dsp(locally_relevant_dofs);
-    DoFTools::make_sparsity_pattern(dof_handler, dsp, constraints, false);
+    DoFTools::make_sparsity_pattern(dof_handler, dsp, hanging_node_constraints, false);
     SparsityTools::distribute_sparsity_pattern(dsp,
                                                locally_owned_dofs,
                                                mpi_communicator,
@@ -201,7 +221,7 @@ namespace PlateWithHole
     FEFaceValues<dim> fe_face_values(mapping,
                                      fe,
                                      face_quadrature_formula,
-                                     update_values | update_quadrature_points | update_JxW_values);
+                                     update_values | update_quadrature_points | update_JxW_values | update_normal_vectors);
 
     const unsigned int dofs_per_cell = fe.n_dofs_per_cell();
 
@@ -276,12 +296,9 @@ namespace PlateWithHole
 
           for (const unsigned int q_point : fe_face_values.quadrature_point_indices())
           {
-            Tensor<1, dim> traction;
-            traction[0] = 100.0; // x-direction traction
-            if (dim > 1)
-              traction[1] = 0.0;
-            if (dim > 2)
-              traction[2] = 0.0;
+            const Tensor<1, dim> n = fe_face_values.normal_vector(q_point);
+            const double p = 0.1;
+            const Tensor<1, dim> traction = p * n; // normal traction
 
             for (const unsigned int i : fe_values.dof_indices())
             {
@@ -294,7 +311,7 @@ namespace PlateWithHole
         }
 
       cell->get_dof_indices(local_dof_indices);
-      constraints.distribute_local_to_global(cell_matrix, cell_rhs, local_dof_indices, system_matrix, system_rhs);
+      hanging_node_constraints.distribute_local_to_global(cell_matrix, cell_rhs, local_dof_indices, system_matrix, system_rhs);
       }
 
     system_matrix.compress(VectorOperation::add);
@@ -309,7 +326,7 @@ namespace PlateWithHole
                                        system_matrix,
                                        solution,
                                        system_rhs,
-                                      false);
+                                      true);
   }
 
   template <int dim>
@@ -322,10 +339,10 @@ namespace PlateWithHole
 
     cg.solve(system_matrix, solution, system_rhs, preconditioner);
 
-    constraints.distribute(solution);
+    hanging_node_constraints.distribute(solution);
     solution_with_ghosts = solution;
     solution_with_ghosts.update_ghost_values();
- 
+
     return solver_control.last_step();
   }
 
@@ -382,11 +399,36 @@ namespace PlateWithHole
 
     data_out.build_patches(mapping);
 
-    data_out.write_vtu_with_pvtu_record("./",
+    const std::string pvtu_filename = data_out.write_vtu_with_pvtu_record("./",
                                         "solution",
                                         cycle,
                                         mpi_communicator,
                                         2);
+    if (this_mpi_process == 0)
+      {
+        static std::vector<std::pair<double, std::string>> times_and_names;
+        times_and_names.emplace_back(cycle, pvtu_filename);
+        std::ofstream pvd_output("solution.pvd");
+        DataOutBase::write_pvd_record(pvd_output, times_and_names);
+      }
+  }
+
+  template <int dim>
+  double ElasticProblem<dim>::compute_solution_L2_norm() const
+  {
+    Vector<float> cellwise_errors(triangulation.n_active_cells());
+    VectorTools::integrate_difference(mapping,
+                                      dof_handler,
+                                      solution_with_ghosts,
+                                      Functions::ZeroFunction<dim>(dim),
+                                      cellwise_errors,
+                                      QGauss<dim>(fe.degree + 1),
+                                      VectorTools::L2_norm);
+    double local_sq = 0.0;
+    for (unsigned int i = 0; i < cellwise_errors.size(); ++i)
+      local_sq += static_cast<double>(cellwise_errors[i]) * static_cast<double>(cellwise_errors[i]);
+    const double global_sq = Utilities::MPI::sum(local_sq, mpi_communicator);
+    return std::sqrt(global_sq);
   }
 
   template <int dim>
@@ -421,7 +463,12 @@ namespace PlateWithHole
             triangulation.set_manifold(static_cast<types::manifold_id>(3), curved);
           }
         else
-          refine_grid();
+          {
+            if (use_uniform_refinement)
+              triangulation.refine_global(1);
+            else
+              refine_grid();
+          }
  
         std::cout << "   Number of active cells:       "
                   << triangulation.n_active_cells() << std::endl;
@@ -436,20 +483,68 @@ namespace PlateWithHole
         pcout << "   Solver converged in " << n_iterations << " iterations."
         << std::endl;
 
-        // Solution norms and relative change diagnostics
-        const double current_solution_norm = solution_with_ghosts.l2_norm();
-        if (previous_solution_norm > 0.0)
-        {
-          const double rel_change = std::abs(current_solution_norm - previous_solution_norm) /
-                                    (previous_solution_norm > 0 ? previous_solution_norm : 1.0);
-          pcout << "   ||u||_2:                       " << current_solution_norm << std::endl;
-          pcout << "   Relative change vs previous:   " << rel_change << std::endl;
-        }
+        // QoI-based convergence via Richardson: Q = ||u||_{L2(Ω)}
+        const double qoi_l2 = compute_solution_L2_norm();
+        qoi_values.push_back(qoi_l2);
+        pcout << "   QoI L2(u):                     " << qoi_l2 << std::endl;
+        bool converged_this_cycle = false;
+        if (qoi_values.size() >= 2)
+          {
+            const double qk   = qoi_values[qoi_values.size()-1];
+            const double qkm1 = qoi_values[qoi_values.size()-2];
+            const double diff_last = std::abs(qk - qkm1);
+            const double denom = std::max(std::abs(qk), 1e-16);
+            const double rel_diff = diff_last / denom;
+            pcout << "   |Q_h - Q_{h/2}|:               " << diff_last << "  (rel " << rel_diff << ")" << std::endl;
+
+            // Prefer Richardson estimate if uniform refinement and have 3 levels
+            if (use_uniform_refinement && qoi_values.size() >= 3)
+              {
+                const double qkm2 = qoi_values[qoi_values.size()-3];
+                const double num = std::abs(qkm1 - qkm2);
+                const double den = std::abs(qk - qkm1);
+                if (den > 0)
+                  {
+                    const double p = std::log(num/den) / std::log(refinement_ratio);
+                    const double denom_r = (std::pow(refinement_ratio, p) - 1.0);
+                    if (std::abs(denom_r) > 1e-14)
+                      {
+                        const double q_extrap = qk + (qk - qkm1) / denom_r;
+                        const double est_err  = std::abs(q_extrap - qk);
+                        const double rel_est  = est_err / std::max(std::abs(q_extrap), 1e-16);
+                        pcout << "   Observed order p (QoI):        " << p << std::endl;
+                        pcout << "   Richardson Q*:                 " << q_extrap << std::endl;
+                        pcout << "   Est. |Q* - Q_h|:               " << est_err << "  (rel " << rel_est << ")" << std::endl;
+                        converged_this_cycle = (rel_est < qoi_tol);
+                      }
+                    else
+                      {
+                        converged_this_cycle = (rel_diff < qoi_tol);
+                      }
+                  }
+                else
+                  {
+                    converged_this_cycle = (rel_diff < qoi_tol);
+                  }
+              }
+            else
+              {
+                converged_this_cycle = (rel_diff < qoi_tol);
+              }
+          }
+
+        if (converged_this_cycle)
+          ++consecutive_qoi_satisfied;
         else
-        {
-          pcout << "   ||u||_2:                       " << current_solution_norm << std::endl;
-        }
-        previous_solution_norm = current_solution_norm;
+          consecutive_qoi_satisfied = 0;
+
+        if (consecutive_qoi_satisfied >= min_consecutive_satisfied)
+          {
+            pcout << "   QoI convergence satisfied " << consecutive_qoi_satisfied
+                  << " consecutive cycles (tol=" << qoi_tol << "). Stopping." << std::endl;
+            output_results(cycle);
+            break;
+          }
         output_results(cycle);
       }
 
